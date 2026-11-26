@@ -1,0 +1,394 @@
+#include <Wire.h>
+#include <Adafruit_VL53L0X.h>
+#include <BH1750.h>
+#include <DHT.h>
+#include <math.h>
+
+// ==================================================
+// VISIONWELL - ESP32-S3 SENSOR FIRMWARE
+// ==================================================
+// Sensors:
+// 1. VL53L0X - Distance
+// 2. BH1750  - Ambient Light
+// 3. DHT11   - Temperature and Humidity
+//
+// Baud Rate: 115200
+// Sampling Interval: 2000 ms
+//
+// DEBUG_SERIAL = true:
+//   Displays initialization and sensor diagnostics.
+//
+// DEBUG_SERIAL = false:
+//   Sends only valid JSON to the Python receiver.
+// ==================================================
+
+
+// ---------- CONFIGURATION ----------
+
+#define DEBUG_SERIAL true
+
+#define TOF_SDA_PIN    5
+#define TOF_SCL_PIN    6
+#define TOF_XSHUT_PIN  4
+
+#define LIGHT_SDA_PIN  8
+#define LIGHT_SCL_PIN  9
+
+#define DHT_PIN        7
+#define DHT_TYPE       DHT11
+
+
+// ---------- I2C BUSES ----------
+
+TwoWire I2C_TOF = TwoWire(0);
+TwoWire I2C_LIGHT = TwoWire(1);
+
+
+// ---------- SENSOR OBJECTS ----------
+
+Adafruit_VL53L0X tof;
+
+BH1750 lightMeter(0x23);
+
+DHT dht(DHT_PIN, DHT_TYPE);
+
+
+// ---------- SENSOR STATUS ----------
+
+bool tofReady = false;
+bool lightReady = false;
+bool dhtStarted = false;
+
+
+// ---------- TIMING ----------
+
+const unsigned long SENSOR_INTERVAL_MS = 2000;
+
+unsigned long lastSampleTime = 0;
+
+
+// ==================================================
+// DEBUG PRINT FUNCTION
+// ==================================================
+
+void debugPrint(const char* message) {
+  if (DEBUG_SERIAL) {
+    Serial.println(message);
+  }
+}
+
+
+// ==================================================
+// SETUP
+// ==================================================
+
+void setup() {
+
+  Serial.begin(115200);
+  
+
+  delay(2000);
+
+  debugPrint("");
+  debugPrint("==================================");
+  debugPrint(" VISIONWELL ESP32-S3 STARTING");
+  debugPrint("==================================");
+
+  // --------------------------------
+  // 1. INITIALIZE TOF SENSOR
+  // --------------------------------
+
+  debugPrint("Initializing TOF sensor...");
+
+  pinMode(TOF_XSHUT_PIN, OUTPUT);
+
+  digitalWrite(TOF_XSHUT_PIN, LOW);
+
+  delay(10);
+
+  digitalWrite(TOF_XSHUT_PIN, HIGH);
+
+  delay(10);
+
+
+  // --------------------------------
+  // 2. INITIALIZE I2C BUSES
+  // --------------------------------
+
+  debugPrint("Initializing I2C buses...");
+
+  bool tofBusStarted =
+    I2C_TOF.begin(TOF_SDA_PIN, TOF_SCL_PIN, 100000);
+
+  bool lightBusStarted =
+    I2C_LIGHT.begin(LIGHT_SDA_PIN, LIGHT_SCL_PIN, 100000);
+
+
+  if (DEBUG_SERIAL) {
+
+    Serial.print("TOF I2C: ");
+
+    Serial.println(tofBusStarted ? "OK" : "FAILED");
+
+    Serial.print("LIGHT I2C: ");
+
+    Serial.println(lightBusStarted ? "OK" : "FAILED");
+  }
+
+
+  // --------------------------------
+  // 3. INITIALIZE VL53L0X
+  // --------------------------------
+
+  tofReady = tof.begin(
+    0x29,
+    false,
+    &I2C_TOF
+  );
+
+  debugPrint(tofReady ? "TOF: OK" : "TOF: FAILED");
+
+
+  // --------------------------------
+  // 4. INITIALIZE BH1750
+  // --------------------------------
+
+  lightReady = lightMeter.begin(
+    BH1750::CONTINUOUS_HIGH_RES_MODE,
+    0x23,
+    &I2C_LIGHT
+  );
+
+  debugPrint(lightReady ? "BH1750: OK" : "BH1750: FAILED");
+
+
+  // --------------------------------
+  // 5. INITIALIZE DHT11
+  // --------------------------------
+
+  debugPrint("Initializing DHT11...");
+
+  dht.begin();
+
+  dhtStarted = true;
+
+  delay(2000);
+
+  debugPrint("DHT11: INITIALIZED");
+
+
+  // --------------------------------
+  // SETUP COMPLETE
+  // --------------------------------
+
+  debugPrint("----------------------------------");
+
+  debugPrint("Sensor initialization completed.");
+
+  debugPrint("Starting sensor readings...");
+
+  debugPrint("----------------------------------");
+}
+
+
+// ==================================================
+// MAIN LOOP
+// ==================================================
+
+void loop() {
+
+  unsigned long now = millis();
+
+  if (now - lastSampleTime < SENSOR_INTERVAL_MS) {
+
+    delay(10);
+
+    return;
+  }
+
+  lastSampleTime = now;
+
+
+  // --------------------------------
+  // 1. READ DISTANCE - VL53L0X
+  // --------------------------------
+
+  float distanceCm = NAN;
+
+  if (tofReady) {
+
+    VL53L0X_RangingMeasurementData_t measurement;
+
+    tof.rangingTest(&measurement, false);
+
+    if (
+      measurement.RangeStatus != 4 &&
+      measurement.RangeMilliMeter > 0
+    ) {
+
+      distanceCm =
+        measurement.RangeMilliMeter / 10.0f;
+    }
+  }
+
+
+  // --------------------------------
+  // 2. READ LIGHT - BH1750
+  // --------------------------------
+
+  float lightLux = NAN;
+
+  if (lightReady) {
+
+    float reading = lightMeter.readLightLevel();
+
+    if (
+      isfinite(reading) &&
+      reading >= 0
+    ) {
+
+      lightLux = reading;
+    }
+  }
+
+
+  // --------------------------------
+  // 3. READ TEMPERATURE AND HUMIDITY
+  // --------------------------------
+
+  float temperatureC = NAN;
+
+  float humidityPercent = NAN;
+
+  if (dhtStarted) {
+
+    temperatureC = dht.readTemperature();
+
+    humidityPercent = dht.readHumidity();
+  }
+
+
+  bool dhtValid =
+
+    isfinite(temperatureC) &&
+
+    isfinite(humidityPercent) &&
+
+    temperatureC >= 0 &&
+
+    temperatureC <= 50 &&
+
+    humidityPercent >= 0 &&
+
+    humidityPercent <= 100;
+
+
+  // --------------------------------
+  // 4. VALIDATE SENSOR READINGS
+  // --------------------------------
+
+  bool sampleValid =
+
+    isfinite(distanceCm) &&
+
+    distanceCm > 0 &&
+
+    isfinite(lightLux) &&
+
+    lightLux >= 0 &&
+
+    dhtValid;
+
+
+  // --------------------------------
+  // 5. DISPLAY DIAGNOSTIC INFORMATION
+  // --------------------------------
+
+  if (DEBUG_SERIAL) {
+
+    Serial.println();
+
+    Serial.println("---------- SENSOR STATUS ----------");
+
+    Serial.print("TOF Status: ");
+
+    Serial.println(tofReady ? "OK" : "FAILED");
+
+    Serial.print("BH1750 Status: ");
+
+    Serial.println(lightReady ? "OK" : "FAILED");
+
+    Serial.print("DHT11 Status: ");
+
+    Serial.println(dhtStarted ? "STARTED" : "FAILED");
+
+
+    Serial.println("---------- SENSOR VALUES ----------");
+
+    Serial.print("Distance: ");
+
+    Serial.println(distanceCm);
+
+    Serial.print("Light: ");
+
+    Serial.println(lightLux);
+
+    Serial.print("Temperature: ");
+
+    Serial.println(temperatureC);
+
+    Serial.print("Humidity: ");
+
+    Serial.println(humidityPercent);
+
+
+    Serial.print("Complete Sample: ");
+
+    Serial.println(sampleValid ? "VALID" : "INVALID");
+
+  }
+
+
+  // --------------------------------
+  // 6. SKIP INVALID SAMPLES
+  // --------------------------------
+
+  if (!sampleValid) {
+
+    debugPrint("WARNING: Invalid sensor reading.");
+
+    debugPrint("Waiting for next sensor cycle...");
+
+    return;
+  }
+
+
+  // --------------------------------
+  // 7. SEND JSON TO PYTHON
+  // --------------------------------
+
+  Serial.printf(
+
+    "{\"distance_cm\":%.1f,"
+    "\"light_lux\":%.1f,"
+    "\"temperature_c\":%.1f,"
+    "\"humidity_percent\":%.1f}\n",
+
+    distanceCm,
+
+    lightLux,
+
+    temperatureC,
+
+    humidityPercent
+  );
+
+
+  if (DEBUG_SERIAL) {
+
+    Serial.println("Valid JSON sample transmitted.");
+
+    Serial.println("----------------------------------");
+  }
+
+}
